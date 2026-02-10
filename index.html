@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Админ панель - Умные шкафы</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+    <div id="loginPage" class="page active">
+        <div class="login-container">
+            <h2>Административная панель</h2>
+            <form id="loginForm" onsubmit="return false;">
+                <div class="input-group">
+                    <label for="username">Логин:</label>
+                    <input type="text" id="username" name="username" required>
+                </div>
+                <div class="input-group">
+                    <label for="password">Пароль:</label>
+                    <input type="password" id="password" name="password" required>
+                </div>
+                <button type="button" onclick="handleLogin()" class="btn btn-primary" style="width: 100%;">Войти</button>
+            </form>
+            <div style="margin-top: 15px; font-size: 12px; color: #666;">
+                <p>Логин: <strong>admin</strong></p>
+                <p>Пароль: <strong>admin123</strong></p>
+            </div>
+        </div>
+    </div>
+
+    <div id="mainPage" class="page">
+        <div class="header">
+            <h1>Управление умными шкафами</h1>
+            <div class="header-right">
+                <span id="lastUpdate" style="font-size: 12px; color: #666;">Обновлено: --:--:--</span>
+                <button id="logoutBtn" class="btn btn-secondary">Выйти</button>
+            </div>
+        </div>
+
+        <div class="tabs">
+            <button class="tab-btn active" data-tab="dashboard">Дашборд</button>
+            <button class="tab-btn" data-tab="lockers">Шкафы</button>
+            <button class="tab-btn" data-tab="rentals">Аренды</button>
+            <button class="tab-btn" data-tab="users">Пользователи</button>
+            <button class="tab-btn" data-tab="support">Поддержка</button>
+            <button class="tab-btn" data-tab="logs">Логи</button>
+            <button class="tab-btn" data-tab="esp32">ESP32</button>
+        </div>
+
+        <div id="dashboardTab" class="tab-content active">
+            <div class="section-header">
+                <h2>Общая статистика</h2>
+                <button id="refreshStatsBtn" class="btn btn-primary btn-sm">Обновить</button>
+            </div>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; margin-bottom: 20px;">
+                <div class="card">
+                    <h3>Всего шкафов</h3>
+                    <div style="font-size: 24px; font-weight: bold;" id="totalLockers">0</div>
+                </div>
+                <div class="card">
+                    <h3>Занято шкафов</h3>
+                    <div style="font-size: 24px; font-weight: bold; color: #dc3545;" id="occupiedLockers">0</div>
+                </div>
+                <div class="card">
+                    <h3>Свободно шкафов</h3>
+                    <div style="font-size: 24px; font-weight: bold; color: #28a745;" id="availableLockers">0</div>
+                </div>
+                <div class="card">
+                    <h3>Пользователей</h3>
+                    <div style="font-size: 24px; font-weight: bold;" id="totalUsers">0</div>
+                </div>
+            </div>
+
+            <div class="card">
+                <h3>Последние действия</h3>
+                <div id="recentActivity" style="min-height: 100px;">
+                    Загрузка...
+                </div>
+            </div>
+        </div>
+
+        <div id="lockersTab" class="tab-content">
+            <div class="section-header">
+                <h2>Управление шкафами</h2>
+                <button onclick="loadLockers()" class="btn btn-primary btn-sm">Обновить</button>
+            </div>
+
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>№</th>
+                            <th>Тип</th>
+                            <th>Статус</th>
+                            <th>Арендатор</th>
+                            <th>ID арендатора</th>
+                            <th>Карт NFC</th>
+                            <th>Аренда до</th>
+                            <th>Открытий</th>
+                            <th>Действия</th>
+                        </tr>
+                    </thead>
+                    <tbody id="lockersList">
+                        <tr><td colspan="9">Загрузка данных...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div id="rentalsTab" class="tab-content">
+            <div class="section-header">
+                <h2>Активные аренды</h2>
+                <button onclick="loadRentals()" class="btn btn-primary btn-sm">Обновить</button>
+            </div>
+
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>ID аренды</th>
+                            <th>Пользователь</th>
+                            <th>Шкаф</th>
+                            <th>Тип шкафа</th>
+                            <th>Начало аренды</th>
+                            <th>Окончание аренды</th>
+                            <th>Осталось</th>
+                            <th>Открытий</th>
+                            <th>Действия</th>
+                        </tr>
+                    </thead>
+                    <tbody id="rentalsList">
+                        <tr><td colspan="9">Загрузка данных...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div id="usersTab" class="tab-content">
+            <div class="section-header">
+                <h2>Пользователи системы</h2>
+                <button onclick="loadUsers()" class="btn btn-primary btn-sm">Обновить</button>
+            </div>
+
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>ID</th>
+                            <th>Имя</th>
+                            <th>Username</th>
+                            <th>Персональный ID</th>
+                            <th>Дата регистрации</th>
+                            <th>Активная аренда</th>
+                            <th>Карт NFC</th>
+                            <th>Статус</th>
+                        </tr>
+                    </thead>
+                    <tbody id="usersList">
+                        <tr><td colspan="8">Загрузка данных...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div id="supportTab" class="tab-content">
+            <div class="section-header">
+                <h2>Обращения в поддержку</h2>
+                <button onclick="loadSupportMessages()" class="btn btn-primary btn-sm">Обновить</button>
+            </div>
+
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>ID</th>
+                            <th>Пользователь</th>
+                            <th>Сообщение</th>
+                            <th>Статус</th>
+                            <th>Дата</th>
+                            <th>Ответ</th>
+                            <th>Действия</th>
+                        </tr>
+                    </thead>
+                    <tbody id="supportList">
+                        <tr><td colspan="7">Загрузка данных...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div id="logsTab" class="tab-content">
+            <div class="section-header">
+                <h2>Логи действий системы</h2>
+                <button onclick="loadLogs()" class="btn btn-primary btn-sm">Обновить</button>
+            </div>
+
+            <div class="card">
+                <h3>Последние действия (100 записей)</h3>
+                <div id="logsList" style="min-height: 300px; max-height: 600px; overflow-y: auto;">
+                    Загрузка...
+                </div>
+            </div>
+        </div>
+
+        <div id="esp32Tab" class="tab-content">
+            <div class="section-header">
+                <h2>Управление ESP32 (Шкаф #1)</h2>
+                <button onclick="loadEsp32Status()" class="btn btn-primary btn-sm">Обновить статус</button>
+            </div>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 20px;">
+                <div class="card">
+                    <h3>Статус системы</h3>
+                    <div style="margin-top: 10px;">
+                        <p><strong>Подключение:</strong> <span id="espStatus" class="status-warning">Проверка...</span></p>
+                        <p><strong>Состояние двери:</strong> <span id="espDoor">Неизвестно</span></p>
+                        <p><strong>Зарегистрировано карт:</strong> <span id="espCards">0</span></p>
+                        <p><strong>Время работы:</strong> <span id="espUptime">--</span></p>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <h3>Управление дверью</h3>
+                    <div style="margin-top: 10px; display: flex; gap: 10px;">
+                        <button onclick="esp32Action('open')" class="btn btn-primary">Открыть</button>
+                        <button onclick="esp32Action('close')" class="btn btn-secondary">Закрыть</button>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <h3>Управление картами</h3>
+                    <div style="margin-top: 10px;">
+                        <button onclick="if(confirm('Очистить все карты на ESP32?')) esp32Action('clear')"
+                                class="btn btn-danger" style="width: 100%; margin-bottom: 10px;">
+                            Очистить все карты
+                        </button>
+                        <p style="font-size: 12px; color: #666;">Для регистрации новых карт используйте Telegram бота</p>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card" style="margin-top: 20px;">
+                <h3>Информация о шкафе #1</h3>
+                <p>Этот шкаф управляется через ESP32 с NFC модулем. Для работы требуется:</p>
+                <ul style="margin: 10px 0 10px 20px; color: #666;">
+                    <li>Подключение ESP32 к WiFi сети</li>
+                    <li>Настроенный IP адрес в конфигурации</li>
+                    <li>NFC карты для доступа пользователей</li>
+                    <li>Сервомотор для управления замком</li>
+                </ul>
+            </div>
+        </div>
+    </div>
+
+    <div id="endRentalModal" class="modal">
+        <div class="modal-content">
+            <span class="close" onclick="hideModal('endRentalModal')">&times;</span>
+            <h3>Завершение аренды</h3>
+            <div id="endRentalModalBody">
+                Вы уверены, что хотите завершить аренду?
+            </div>
+            <div class="modal-actions">
+                <button onclick="confirmEndRental()" class="btn btn-danger">Да, завершить</button>
+                <button onclick="hideModal('endRentalModal')" class="btn btn-secondary">Отмена</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="replySupportModal" class="modal">
+        <div class="modal-content">
+            <span class="close" onclick="hideModal('replySupportModal')">&times;</span>
+            <h3>Ответ на обращение</h3>
+            <div id="replySupportModalBody">
+
+            </div>
+            <div class="modal-actions">
+                <button onclick="sendSupportReply()" class="btn btn-primary">Отправить ответ</button>
+                <button onclick="hideModal('replySupportModal')" class="btn btn-secondary">Отмена</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="/script.js"></script>
+</body>
+</html>
