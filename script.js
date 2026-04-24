@@ -41,7 +41,6 @@ function updateLastUpdateTime() {
 }
 
 function showAlert(title, message, type = 'info') {
-
     const oldAlerts = document.querySelectorAll('.alert');
     oldAlerts.forEach(alert => alert.remove());
 
@@ -784,7 +783,6 @@ async function viewUserCards(userId, userName) {
 
 async function createDemoCard(userId) {
     try {
-
         const users = await apiRequest('/users');
         const user = users.find(u => u.user_id === userId);
 

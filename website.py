@@ -177,12 +177,9 @@ def get_stats():
 def get_support_tickets():
     if not check_api_key():
         return jsonify({'error': 'Unauthorized'}), 401
-
     try:
-
         tickets = db.get_all_tickets()
         result = [dict(t) for t in tickets]
-
         logger.info(f"Загружено {len(result)} обращений")
         return jsonify(result)
     except Exception as e:
@@ -277,13 +274,9 @@ def resolve_ticket(ticket_id):
 def end_rental(rental_id):
     if not check_api_key():
         return jsonify({'error': 'Unauthorized'}), 401
-
     try:
-
         rental = db.get_rental_by_id(rental_id)
-
         if not rental:
-
             rental = db.get_rental_by_user_id(rental_id)
             if not rental:
                 return jsonify({'success': False, 'error': 'Аренда не найдена'}), 404
@@ -487,24 +480,17 @@ def create_card():
 def check_card():
     uid = request.args.get('uid')
     locker_number = request.args.get('locker_number', 1)
-
     if not uid:
         return jsonify({"access": False, "error": "No UID"}), 400
-
     try:
-
         card = db.get_card_by_uid(uid)
-
         if card:
-
             rental = db.get_active_rental(card['user_id'])
             if rental and rental[3] == int(locker_number):
-
                  db.log_access(rental[0], "rfid")
                  return jsonify({"access": True, "message": "Access Granted"})
             else:
                  return jsonify({"access": False, "message": "Rental Expired or Wrong Locker"})
-
         reg_session = db.get_card_registration_session(locker_number)
         if reg_session:
             user_id = reg_session['user_id']

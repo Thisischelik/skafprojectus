@@ -1,6 +1,6 @@
-import logging
+﻿import logging
 import requests
-import time
+import asyncio
 from datetime import datetime, timedelta
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
@@ -9,11 +9,18 @@ from config import BOT_TOKEN, ESP32_IP, ADMIN_USER_ID
 
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
+    level=logging.INFO # Возвращаем INFO, чтобы видеть запуск
 )
 logger = logging.getLogger(__name__)
 
+# Оставляем тихими только вспомогательные библиотеки
+logging.getLogger('apscheduler').setLevel(logging.WARNING)
+logging.getLogger('httpx').setLevel(logging.WARNING)
+
+print("🚀 ЗАПУСК БОТА...")
+
 db = LockerDatabase()
+print("📁 База данных подключена")
 
 class ESP32Client:
     def __init__(self, base_ip=ESP32_IP):
@@ -22,7 +29,7 @@ class ESP32Client:
     def check_online(self, locker_number):
         try:
             if locker_number == 1 and self.base_ip:
-                response = requests.get(f"http://{self.base_ip}/status", timeout=5)
+                response = requests.get(f"http://{self.base_ip}/api/data", timeout=5)
                 return response.status_code == 200
             else:
                 return True
@@ -35,7 +42,6 @@ class ESP32Client:
                 response = requests.get(f"http://{self.base_ip}/open", timeout=10)
                 return response.status_code == 200, "Шкафчик открыт"
             else:
-                time.sleep(1)
                 return True, f"✅ Шкафчик #{locker_number} открыт (демо)"
         except Exception as e:
             if locker_number == 1:
@@ -49,7 +55,6 @@ class ESP32Client:
                 response = requests.get(f"http://{self.base_ip}/close", timeout=10)
                 return response.status_code == 200, "Шкафчик закрыт"
             else:
-                time.sleep(1)
                 return True, f"✅ Шкафчик #{locker_number} закрыт (демо)"
         except Exception as e:
             if locker_number == 1:
@@ -60,10 +65,117 @@ class ESP32Client:
 esp32 = ESP32Client()
 app_instance = None
 
+async def poll_esp32_data(context: ContextTypes.DEFAULT_TYPE):
+    if not ESP32_IP:
+        return
+        
+    try:
+        # 1. Запрашиваем данные
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Опрос ESP32 ({ESP32_IP})...") # Убрал \r для чистоты логов
+        response = requests.get(f"http://{ESP32_IP}/api/data", timeout=5) # Увеличил таймаут
+        
+        if response.status_code == 200:
+            data = response.json()
+            print(f"    ├─ Ответ от ESP32: {data}") # ПРОВЕРКА JSON
+            
+            # Извлекаем ID из ЛЮБОГО ключа (у тебя в bot.ino сейчас 'last_card')
+            last_card = data.get("uid") or data.get("last_card")
+            locker_status = data.get("status")
+            
+            if last_card and str(last_card) != "None" and len(str(last_card)) > 2:
+                print(f"    └─ >>> КАРТА ДЛЯ ТЕСТА: {last_card}")
+                
+                # Пытаемся сбросить ESP32
+                try: requests.get(f"http://{ESP32_IP}/api/data?clear=1", timeout=1)
+                except: pass
+
+                # 1. СНАЧАЛА ПРОВЕРЯЕМ РЕЖИМ РЕГИСТРАЦИИ (любая активная сессия)
+                try:
+                    cursor = db.conn.cursor()
+                    now = datetime.now()
+                    cursor.execute('''
+                        SELECT id, user_id, locker_number FROM card_registration_sessions 
+                        WHERE expires_at > ? 
+                        ORDER BY created_at DESC LIMIT 1
+                    ''', (now,))
+                    reg_session = cursor.fetchone()
+                except:
+                    reg_session = None
+
+                if reg_session:
+                    session_id, user_id, locker_num = reg_session
+                    print(f"    ├─ РЕЖИМ РЕГИСТРАЦИИ: Сессия найдена (User:{user_id}, Шкаф:{locker_num})")
+                    
+                    # Ищем активную аренду для привязки
+                    cursor.execute("SELECT id FROM rentals WHERE user_id = ? AND status = 'active' LIMIT 1", (user_id,))
+                    rental_row = cursor.fetchone()
+                    rental_id = rental_row[0] if rental_row else None
+                    
+                    try:
+                        # Проверяем, нет ли уже этой карты
+                        cursor.execute("SELECT card_uid FROM rfid_cards WHERE card_uid = ?", (last_card,))
+                        if cursor.fetchone():
+                            print(f"    └─ КАРТА УЖЕ В БАЗЕ. Пропускаю регистрацию.")
+                            await notify_user(user_id, f"⚠️ Карта `{last_card}` уже была зарегистрирована ранее.")
+                        else:
+                            # Добавляем карту
+                            cursor.execute('''
+                                INSERT INTO rfid_cards (card_uid, user_id, locker_number, rental_id, is_active)
+                                VALUES (?, ?, ?, ?, 1)
+                            ''', (last_card, user_id, locker_num, rental_id))
+                            db.conn.commit()
+                            db.delete_card_registration_session(session_id)
+                            print(f"    └─ УСПЕХ: Карта {last_card} привязана к пользователю {user_id}")
+                            await notify_user(user_id, f"✅ Карта `{last_card}` успешно привязана к шкафчику #{locker_num}!")
+                    except Exception as e:
+                        print(f"    └─ ОШИБКА регистрации БД: {e}")
+
+                else:
+                    # 2. ЕСЛИ НЕ РЕГИСТРАЦИЯ - ПРОВЕРЯЕМ ДОСТУП
+                    print(f"    ├─ Проверка доступа для карты {last_card}...")
+                    
+                    # Получаем данные о карте и владельце одним запросом
+                    cursor = db.conn.cursor()
+                    cursor.execute('''
+                        SELECT rc.user_id, rc.locker_number, rc.rental_id, r.status as rental_status
+                        FROM rfid_cards rc
+                        LEFT JOIN rentals r ON rc.rental_id = r.id
+                        WHERE rc.card_uid = ? AND rc.is_active = 1
+                    ''', (last_card,))
+                    card_data = cursor.fetchone()
+
+                    if card_data:
+                        user_id, locker_number, rental_id, rental_status = card_data
+                        print(f"    ├─ Владелец: {user_id}, Шкаф: #{locker_number}, Статус аренды: {rental_status}")
+                        
+                        if rental_status == 'active':
+                            # Выполняем действие
+                            if locker_status == "closed":
+                                print(f"    └─ КОМАНДА: ОТКРЫТЬ Шкаф #{locker_number}")
+                                esp32.open_locker(locker_number)
+                                db.log_access(rental_id, "rfid")
+                                await notify_user(user_id, f"🔓 Шкафчик #{locker_number} открыт картой")
+                            else:
+                                print(f"    └─ КОМАНДА: ЗАКРЫТЬ Шкаф #{locker_number}")
+                                esp32.close_locker(locker_number)
+                                await notify_user(user_id, f"🔒 Шкафчик #{locker_number} закрыт картой")
+                        else:
+                            print(f"    └─ ДОСТУП ЗАПРЕЩЕН: Аренда не активна (статус: {rental_status})")
+                            await notify_user(user_id, f"❌ Карта считана, но ваша аренда #{rental_id} не активна.")
+                    else:
+                        print(f"    └─ КАРТА НЕИЗВЕСТНА: {last_card}")
+        
+    except Exception as e:
+        # print(f"DEBUG Error: {e}") 
+        pass
+                        
+    except Exception as e:
+        pass
+
 async def notify_user(user_id, message):
     try:
         if app_instance:
-            await app_instance.bot.send_message(chat_id=user_id, text=message)
+            await app_instance.bot.send_message(chat_id=user_id, text=message, parse_mode='Markdown')
             logger.info(f"Уведомление отправлено пользователю {user_id}")
     except Exception as e:
         logger.error(f"Ошибка отправки уведомления пользователю {user_id}: {e}")
@@ -198,7 +310,7 @@ async def handle_locker_selection(update: Update, context: ContextTypes.DEFAULT_
         except Exception as e:
             await query.edit_message_text(f"❌ Не удалось арендовать шкафчик: {str(e)}")
 
-async def open_locker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def open_locker_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     rental = db.get_active_rental(user_id)
     
@@ -219,13 +331,11 @@ async def open_locker(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if success:
         db.log_access(rental[0], "telegram")
-        open_count = db.get_open_count(rental[0])
-        response = f"🔓 {message}\n📊 Открытий: {open_count}"
-        await update.message.reply_text(response)
+        await update.message.reply_text(f"🔓 {message}")
     else:
         await update.message.reply_text(f"❌ Ошибка: {message}")
 
-async def close_locker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def close_locker_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     rental = db.get_active_rental(user_id)
     
@@ -253,7 +363,6 @@ async def check_rental_status(update: Update, context: ContextTypes.DEFAULT_TYPE
         time_left = rental[6] - datetime.now()
         hours_left = max(0, int(time_left.total_seconds() // 3600))
         minutes_left = max(0, int((time_left.total_seconds() % 3600) // 60))
-        open_count = db.get_open_count(rental[0])
         locker_type = "🟢 Реальный" if locker_number == 1 else "🟡 Демо"
         
         cards = db.get_user_cards(user_id)
@@ -266,7 +375,6 @@ async def check_rental_status(update: Update, context: ContextTypes.DEFAULT_TYPE
 🗄️ Шкафчик: #{locker_number}
 📋 Тип: {locker_type}
 ⏰ Осталось: {hours_left}ч {minutes_left}м
-🔓 Открытий: {open_count}
 🔑 Карт NFC: {card_count}
 🕐 До: {rental[6].strftime('%d.%m.%Y %H:%M')}
         """
@@ -329,7 +437,7 @@ async def show_my_cards(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cards_text += f"   ID: `{card_preview}`\n"
         cards_text += f"   📅 Зарегистрирована: {card['registered_at']}\n"
         
-        if card['card_uid'].startswith("DEMO_"):
+        if card['card_uid'].startswith("DEMO_") or locker_number == 1:
             keyboard.append([
                 InlineKeyboardButton(
                     f"🗑️ Удалить карту #{i}", 
@@ -361,12 +469,11 @@ async def handle_card_actions(update: Update, context: ContextTypes.DEFAULT_TYPE
     
     if query.data.startswith("add_real_card_"):
         locker_number = int(query.data.split("_")[3])
-        
-        db.create_card_registration_session(user_id, locker_number, duration_seconds=30)
+        db.create_card_registration_session(user_id, locker_number, duration_seconds=60)
         
         await query.edit_message_text(
             f"⏳ **Режим добавления карты активирован!**\n\n"
-            f"У вас есть **30 секунд**, чтобы приложить новую NFC карту к считывателю шкафчика #{locker_number}.\n\n"
+            f"У вас есть **60 секунд**, чтобы приложить новую NFC карту к считывателю шкафчика #{locker_number}.\n\n"
             f"Как только карта будет считана, она автоматически привяжется к вашему аккаунту.",
             parse_mode='Markdown'
         )
@@ -375,37 +482,27 @@ async def handle_card_actions(update: Update, context: ContextTypes.DEFAULT_TYPE
     if query.data.startswith("add_demo_card_"):
         rental_id = int(query.data.split("_")[3])
         rental = db.get_rental_by_id(rental_id)
-        
         if not rental:
             await query.edit_message_text("❌ Аренда не найдена!")
             return
         
         try:
             demo_card = db.generate_demo_card(user_id, rental[3], rental_id)
-            
-            card_preview = demo_card[:40] + "..." if len(demo_card) > 40 else demo_card
-            
             await query.edit_message_text(
                 f"✅ Виртуальная карта добавлена!\n\n"
-                f"🔑 ID карты: `{card_preview}`\n"
+                f"🔑 ID карты: `{demo_card}`\n"
                 f"🗄️ Шкаф: #{rental[3]}\n\n"
                 f"💡 Теперь вы можете использовать эту карту для доступа",
                 parse_mode='Markdown'
             )
-            
         except Exception as e:
             await query.edit_message_text(f"❌ Ошибка создания карты: {str(e)}")
     
     elif query.data.startswith("delete_card_"):
         card_uid = query.data.replace("delete_card_", "")
-        
         try:
             if db.delete_rfid_card(card_uid):
-                await query.edit_message_text(
-                    f"✅ Карта удалена!\n\n"
-                    f"🗑️ ID: `{card_uid[:30]}...`",
-                    parse_mode='Markdown'
-                )
+                await query.edit_message_text("✅ Карта удалена!")
             else:
                 await query.edit_message_text("❌ Карта не найдена!")
         except Exception as e:
@@ -425,17 +522,12 @@ async def end_rental(update: Update, context: ContextTypes.DEFAULT_TYPE):
     locker_number = rental[3]
     rental_id = rental[0]
     
-    cards = db.get_user_cards(user_id)
-    card_count = len(cards)
-    
     await update.message.reply_text(f"🔄 Завершаю аренду шкафчика #{locker_number}...")
     
     if locker_number == 1:
         esp32.close_locker(locker_number)
     
     db.complete_rental(rental_id)
-    
-    open_count = db.get_open_count(rental_id)
     duration = datetime.now() - rental[5]
     hours_used = int(duration.total_seconds() // 3600)
     
@@ -445,23 +537,15 @@ async def end_rental(update: Update, context: ContextTypes.DEFAULT_TYPE):
 🗄️ Шкафчик: #{locker_number}
 📊 Статистика:
 ⏱️ Время: {hours_used} часов
-🔓 Открытий: {open_count} раз
-🔑 Удалено карт NFC: {card_count}
-
-✅ Все карты NFC удалены
+✅ Все карты NFC отвязаны
     """
-    
     await update.message.reply_text(summary_text)
 
 async def support_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     context.user_data['awaiting_support'] = True
-    
     tickets = db.get_user_tickets(user_id)
-    
-    keyboard = []
-    
-    keyboard.append([InlineKeyboardButton("➕ Создать новое обращение", callback_data="create_ticket")])
+    keyboard = [[InlineKeyboardButton("➕ Создать новое обращение", callback_data="create_ticket")]]
     
     if tickets:
         for ticket in tickets[:5]:
@@ -470,392 +554,188 @@ async def support_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"open_ticket_{ticket['id']}")])
     
     await update.message.reply_text(
-        "📞 Служба поддержки\n\n"
-        "Выберите тему обращения или создайте новую:",
+        "📞 Служба поддержки\n\nВыберите тему обращения или создайте новую:",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
-    
     await update.message.reply_text(
         "Для выхода нажмите кнопку ниже:",
-        reply_markup=ReplyKeyboardMarkup([["❌ Выйти из поддержки"]], resize_keyboard=True)
+        reply_markup=ReplyKeyboardMarkup([["🏠 Главное меню"]], resize_keyboard=True)
     )
-
-async def handle_support_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if context.user_data.get('awaiting_support'):
-        user_id = update.effective_user.id
-        message_text = update.message.text
-        
-        if message_text == "❌ Выйти из поддержки":
-            context.user_data['awaiting_support'] = False
-            context.user_data.pop('active_ticket_id', None)
-            context.user_data.pop('creating_ticket', None)
-            await update.message.reply_text("Вы вышли из режима поддержки.", reply_markup=ReplyKeyboardMarkup([["🗄️ Арендовать шкафчик"], ["📊 Моя аренда", "🔑 Мои карты NFC"], ["🔓 Открыть шкафчик", "🔒 Закрыть шкафчик"], ["🏁 Завершить аренду", "📞 Поддержка"]], resize_keyboard=True))
-            return
-
-        if context.user_data.get('creating_ticket'):
-            subject = message_text
-            ticket_id = db.create_ticket(user_id, subject)
-            context.user_data['active_ticket_id'] = ticket_id
-            context.user_data['creating_ticket'] = False
-            
-            await update.message.reply_text(
-                f"✅ Обращение #{ticket_id} создано!\n"
-                f"Тема: {subject}\n\n"
-                f"Теперь опишите вашу проблему подробнее:"
-            )
-            return
-
-        active_ticket_id = context.user_data.get('active_ticket_id')
-        if active_ticket_id:
-            db.add_ticket_message(active_ticket_id, user_id, 'user', message_text)
-            await update.message.reply_text("✅ Сообщение отправлено")
-        else:
-            await update.message.reply_text("⚠️ Сначала выберите обращение или создайте новое.")
-            await support_command(update, context)
-
-async def show_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    
-    if user_id != ADMIN_USER_ID:
-        await update.message.reply_text("❌ Доступ запрещен")
-        return
-    
-    keyboard = [
-        [InlineKeyboardButton("📊 Статус всех шкафов", callback_data="admin_status")],
-        [InlineKeyboardButton("👥 Активные аренды", callback_data="admin_rentals")],
-        [InlineKeyboardButton("🔭 Обращения в поддержку", callback_data="admin_support")],
-        [InlineKeyboardButton("🔄 Обновить данные", callback_data="admin_refresh")]
-    ]
-    
-    await update.message.reply_text(
-        "🛠️ Админ панель\n\n"
-        "Выберите раздел для управления:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
-async def handle_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    user_id = query.from_user.id
-    
-    if user_id != ADMIN_USER_ID:
-        await query.edit_message_text("❌ Доступ запрещен")
-        return
-    
-    if query.data == "admin_status":
-        await show_admin_status(query)
-    elif query.data == "admin_rentals":
-        await show_admin_rentals(query)
-    elif query.data == "admin_support":
-        await show_admin_support_menu(query)
-    elif query.data == "admin_refresh":
-        await show_admin_panel_query(query)
-
-async def handle_support_actions(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    
-    if query.data == "create_ticket":
-        context.user_data['creating_ticket'] = True
-        await query.edit_message_text("✍️ Введите тему вашего обращения (например: 'Не открывается шкаф'):")
-        
-    elif query.data.startswith("open_ticket_"):
-        ticket_id = int(query.data.split("_")[2])
-        context.user_data['active_ticket_id'] = ticket_id
-        
-        ticket = db.get_ticket(ticket_id)
-        messages = db.get_ticket_messages(ticket_id)
-        
-        history_text = f"🎫 Обращение #{ticket['id']}: {ticket['subject']}\n\n"
-        if not messages:
-            history_text += "История пуста."
-        else:
-            for msg in messages[-10:]:
-                sender = "👤" if msg['sender'] == 'user' else "👮‍♂️"
-                history_text += f"{sender}: {msg['message']}\n"
-        
-        history_text += "\n✍️ Напишите сообщение для ответа:"
-        
-        await query.edit_message_text(history_text)
-
-async def show_admin_status(query):
-    lockers = db.get_all_lockers_status()
-    text = "📊 Статус шкафчиков:\n\n"
-    
-    for locker in lockers:
-        status = "🔴 Занят" if locker['status'] == 'rented' else "🟢 Свободен"
-        if locker['locker_number'] == 1:
-            online = "Online" if esp32.check_online(1) else "Offline"
-            text += f"#{locker['locker_number']} (Real): {status} [{online}]\n"
-        else:
-            text += f"#{locker['locker_number']} (Demo): {status}\n"
-            
-    keyboard = [[InlineKeyboardButton("↩️ Назад", callback_data="admin_back")]]
-    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
-
-async def show_admin_rentals(query):
-    rentals = db.get_all_active_rentals()
-    
-    if not rentals:
-        keyboard = [[InlineKeyboardButton("↩️ Назад", callback_data="admin_back")]]
-        await query.edit_message_text(
-            "👥 Нет активных аренд",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
-        return
-        
-    text = "👥 Активные аренды:\n\n"
-    keyboard = []
-    
-    for rental in rentals:
-        user = db.get_user_info(rental['user_id'])
-        time_left = datetime.fromisoformat(rental['end_time']) - datetime.now()
-        hours = int(time_left.total_seconds() // 3600)
-        
-        text += f"#{rental['locker_number']} - {user['username']} (ID: {user['personal_id']})\n"
-        text += f"⏳ Осталось: {hours}ч\n"
-        text += "—" * 10 + "\n"
-        
-        keyboard.append([InlineKeyboardButton(f"🏁 Завершить #{rental['locker_number']}", callback_data=f"admin_end_{rental['id']}")])
-        
-    keyboard.append([InlineKeyboardButton("↩️ Назад", callback_data="admin_back")])
-    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
-
-async def show_admin_support_menu(query):
-    tickets = db.get_all_tickets()
-    
-    if not tickets:
-        keyboard = [[InlineKeyboardButton("↩️ Назад", callback_data="admin_back")]]
-        await query.edit_message_text(
-            "🔭 Нет активных обращений",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
-        return
-    
-    text = "📞 Активные обращения:\n\n"
-    keyboard = []
-    
-    for ticket in tickets[:10]:
-        unread = "🔴" if ticket['unread_count'] > 0 else ""
-        status = "🟢" if ticket['status'] == 'open' else "✅"
-        last_msg = ticket['last_message'][:20] + "..." if ticket['last_message'] else "Нет сообщений"
-        
-        button_text = f"{unread} {status} #{ticket['id']} {ticket['subject']}"
-        keyboard.append([InlineKeyboardButton(button_text, callback_data=f"view_ticket_{ticket['id']}")])
-        
-        text += f"{unread} #{ticket['id']} {ticket['subject']} ({ticket['first_name']})\n"
-        text += f"💬 {last_msg}\n"
-        text += "—" * 15 + "\n"
-    
-    keyboard.append([InlineKeyboardButton("🔄 Обновить", callback_data="admin_support")])
-    keyboard.append([InlineKeyboardButton("↩️ Назад", callback_data="admin_back")])
-    
-    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
-
-async def show_admin_ticket_history(query, ticket_id):
-    ticket = db.get_ticket(ticket_id)
-    messages = db.get_ticket_messages(ticket_id)
-    
-    db.mark_ticket_read(ticket_id)
-    
-    text = f"🎫 Обращение #{ticket['id']}\n"
-    text += f"👤 {ticket['first_name']} (@{ticket['username']})\n"
-    text += f"📝 Тема: {ticket['subject']}\n"
-    text += f"📊 Статус: {ticket['status']}\n\n"
-    
-    if not messages:
-        text += "История сообщений пуста"
-    else:
-        for msg in messages[-10:]:
-            sender = "👤" if msg['sender'] == 'user' else "👮‍♂️"
-            time_str = datetime.fromisoformat(msg['created_at']).strftime('%H:%M')
-            text += f"{sender} [{time_str}] {msg['message']}\n"
-    
-    keyboard = [
-        [InlineKeyboardButton("↩️ Ответить", callback_data=f"reply_ticket_{ticket_id}")],
-        [InlineKeyboardButton("✅ Решено", callback_data=f"resolve_ticket_{ticket_id}")],
-        [InlineKeyboardButton("🔙 К списку", callback_data="admin_support")]
-    ]
-    
-    try:
-        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
-    except:
-        await query.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
-
-async def handle_admin_actions(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    
-    if query.data == "admin_back":
-        await show_admin_panel_query(query)
-    
-    elif query.data.startswith("admin_end_"):
-        rental_id = int(query.data.split("_")[2])
-        rental = db.get_rental_by_id(rental_id)
-        if rental:
-            user_id = rental[1]
-            locker_number = rental[3]
-            db.complete_rental(rental_id)
-            notification = f"⚠️ Уведомление от администратора\n\n🛠️ Ваша аренда была завершена администратором\n🗄️ Шкафчик: #{locker_number}"
-            await notify_user(user_id, notification)
-        await query.edit_message_text("✅ Аренда завершена администратором")
-        await show_admin_rentals(query)
-    
-    elif query.data.startswith("view_ticket_"):
-        ticket_id = int(query.data.split("_")[2])
-        await show_admin_ticket_history(query, ticket_id)
-        
-    elif query.data.startswith("reply_ticket_"):
-        ticket_id = int(query.data.split("_")[2])
-        context.user_data['admin_reply_ticket_id'] = ticket_id
-        await query.message.reply_text(
-            f"✍️ Введите ответ для обращения #{ticket_id}:\n"
-            "Для отмены введите /cancel"
-        )
-        
-    elif query.data.startswith("resolve_ticket_"):
-        ticket_id = int(query.data.split("_")[2])
-        ticket = db.get_ticket(ticket_id)
-        
-        db.resolve_ticket(ticket_id)
-        
-        resolve_msg = f"✅ Ваше обращение #{ticket_id} ('{ticket['subject']}') отмечено как решённое."
-        db.add_ticket_message(ticket_id, ADMIN_USER_ID, 'admin', resolve_msg)
-        await notify_user(ticket['user_id'], resolve_msg)
-        
-        await query.message.reply_text(f"✅ Обращение #{ticket_id} закрыто.")
-        await show_admin_support_menu(query)
-
-async def handle_admin_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    
-    if user_id == ADMIN_USER_ID and 'admin_reply_ticket_id' in context.user_data:
-        ticket_id = context.user_data['admin_reply_ticket_id']
-        message_text = update.message.text
-        
-        if message_text == "/cancel":
-            del context.user_data['admin_reply_ticket_id']
-            await update.message.reply_text("❌ Ответ отменен")
-            return
-
-        ticket = db.get_ticket(ticket_id)
-        
-        db.add_ticket_message(ticket_id, user_id, 'admin', message_text)
-        
-        await notify_user(ticket['user_id'], f"👮‍♂️ Ответ поддержки (Обращение #{ticket_id}):\n{message_text}")
-        
-        await update.message.reply_text(f"✅ Ответ отправлен в обращение #{ticket_id}")
-        
-        del context.user_data['admin_reply_ticket_id']
-
-async def show_admin_panel_query(query):
-    keyboard = [
-        [InlineKeyboardButton("📊 Статус всех шкафов", callback_data="admin_status")],
-        [InlineKeyboardButton("👥 Активные аренды", callback_data="admin_rentals")],
-        [InlineKeyboardButton("🔭 Обращения в поддержку", callback_data="admin_support")],
-        [InlineKeyboardButton("🔄 Обновить данные", callback_data="admin_refresh")]
-    ]
-    
-    await query.edit_message_text(
-        "🛠️ Админ панель\n\n"
-        "Данные обновлены! Выберите раздел для управления:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
-async def show_website_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    website_text = """
-🌐 Веб-админ панель
-
-📊 Доступные функции:
-• Просмотр всех шкафов и их статуса
-• Управление активными арендами
-• Просмотр пользователей и их карт
-• Ответы на обращения в поддержку (ТОЛЬКО ПРОСМОТР)
-• Управление ESP32
-
-🔗 Доступ: http://localhost:5000
-🔑 Логин: admin / admin123
-
-⚠️ Важно: Отвечать на обращения можно только через Telegram бота!
-    """
-    await update.message.reply_text(website_text)
 
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     text = update.message.text
     
+    if text == "🏠 Главное меню":
+        context.user_data.clear()
+        await start(update, context)
+        return
+
     if user_id == ADMIN_USER_ID and context.user_data.get('admin_reply_ticket_id'):
-        await handle_admin_message(update, context)
+        ticket_id = context.user_data['admin_reply_ticket_id']
+        if text == "/cancel":
+            del context.user_data['admin_reply_ticket_id']
+            await update.message.reply_text("❌ Ответ отменен")
+            return
+        ticket = db.get_ticket(ticket_id)
+        db.add_ticket_message(ticket_id, user_id, 'admin', text)
+        await notify_user(ticket['user_id'], f"👮‍♂️ Ответ поддержки (Обращение #{ticket_id}):\n{text}")
+        await update.message.reply_text(f"✅ Ответ отправлен.")
+        del context.user_data['admin_reply_ticket_id']
         return
     
     if context.user_data.get('awaiting_support'):
-        await handle_support_message(update, context)
+        if context.user_data.get('creating_ticket'):
+            ticket_id = db.create_ticket(user_id, text)
+            context.user_data['active_ticket_id'] = ticket_id
+            context.user_data['creating_ticket'] = False
+            await update.message.reply_text(f"✅ Обращение #{ticket_id} создано!\n\nТеперь опишите проблему подробнее:")
+            return
+            
+        active_ticket_id = context.user_data.get('active_ticket_id')
+        if active_ticket_id:
+            db.add_ticket_message(active_ticket_id, user_id, 'user', text)
+            await update.message.reply_text("✅ Сообщение отправлено")
+            return
+
+    if text == "🗄️ Арендовать шкафчик": await rent_locker(update, context)
+    elif text == "📊 Моя аренда": await check_rental_status(update, context)
+    elif text == "🔑 Мои карты NFC": await show_my_cards(update, context)
+    elif text == "🔓 Открыть шкафчик": await open_locker_cmd(update, context)
+    elif text == "🔒 Закрыть шкафчик": await close_locker_cmd(update, context)
+    elif text == "🏁 Завершить аренду": await end_rental(update, context)
+    elif text == "📞 Поддержка": await support_command(update, context)
+    elif text == "🛠️ Админ панель": await show_admin_panel(update, context)
+    elif text == "🌐 Веб-сайт": await show_website_info(update, context)
+    else: await update.message.reply_text("Используйте кнопки для управления")
+
+async def show_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_USER_ID: return
+    keyboard = [
+        [InlineKeyboardButton("📊 Статус всех шкафов", callback_data="admin_status")],
+        [InlineKeyboardButton("👥 Активные аренды", callback_data="admin_rentals")],
+        [InlineKeyboardButton("🔭 Обращения в поддержку", callback_data="admin_support")],
+        [InlineKeyboardButton("🔄 Обновить данные", callback_data="admin_refresh")]
+    ]
+    await update.message.reply_text("🛠️ Админ панель", reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def handle_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.data == "admin_status": await show_admin_status(query)
+    elif query.data == "admin_rentals": await show_admin_rentals(query)
+    elif query.data == "admin_support": await show_admin_support_menu(query)
+    elif query.data == "admin_refresh": await show_admin_panel_query(query)
+
+async def show_admin_status(query):
+    lockers = db.get_all_lockers_status()
+    text = "📊 Статус шкафчиков:\n\n"
+    for locker in lockers:
+        status = "🔴 Занят" if locker['status'] == 'rented' else "🟢 Свободен"
+        online = "Online" if locker['locker_number'] == 1 and esp32.check_online(1) else ""
+        text += f"#{locker['locker_number']}: {status} {online}\n"
+    keyboard = [[InlineKeyboardButton("↩️ Назад", callback_data="admin_back")]]
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def show_admin_rentals(query):
+    rentals = db.get_all_active_rentals()
+    if not rentals:
+        await query.edit_message_text("👥 Нет активных аренд", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Назад", callback_data="admin_back")]]))
         return
-    
-    # Обработка обычных команд
-    if text == "🗄️ Арендовать шкафчик":
-        await rent_locker(update, context)
-    elif text == "📊 Моя аренда":
-        await check_rental_status(update, context)
-    elif text == "🔑 Мои карты NFC":
-        await show_my_cards(update, context)
-    elif text == "🔓 Открыть шкафчик":
-        await open_locker(update, context)
-    elif text == "🔒 Закрыть шкафчик":
-        await close_locker(update, context)
-    elif text == "🏁 Завершить аренду":
-        await end_rental(update, context)
-    elif text == "📞 Поддержка":
-        await support_command(update, context)
-    elif text == "🛠️ Админ панель":
-        await show_admin_panel(update, context)
-    elif text == "🌐 Веб-сайт":
-        await show_website_info(update, context)
-    else:
-        await update.message.reply_text("Используйте кнопки для управления")
+    text = "👥 Активные аренды:\n\n"
+    keyboard = []
+    for rental in rentals:
+        text += f"#{rental['locker_number']} - {rental['username']} (ID: {rental['user_id']})\n"
+        keyboard.append([InlineKeyboardButton(f"🏁 Завершить #{rental['locker_number']}", callback_data=f"admin_end_{rental['id']}")])
+    keyboard.append([InlineKeyboardButton("↩️ Назад", callback_data="admin_back")])
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
 
-async def get_my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    await update.message.reply_text(f"🆔 Ваш Telegram ID: `{user_id}`", parse_mode='Markdown')
+async def show_admin_support_menu(query):
+    tickets = db.get_all_tickets()
+    if not tickets:
+        await query.edit_message_text("🔭 Нет обращений", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Назад", callback_data="admin_back")]]))
+        return
+    text = "📞 Активные обращения:\n\n"
+    keyboard = []
+    for ticket in tickets[:10]:
+        unread = "🔴" if ticket['unread_count'] > 0 else ""
+        keyboard.append([InlineKeyboardButton(f"{unread} #{ticket['id']} {ticket['subject']}", callback_data=f"view_ticket_{ticket['id']}")])
+    keyboard.append([InlineKeyboardButton("↩️ Назад", callback_data="admin_back")])
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
 
-def check_expired_rentals():
-    try:
-        expired = db.get_expired_rentals()
-        for rental in expired:
-            db.complete_rental(rental[0])
-            logger.info(f"Автозавершена аренда #{rental[0]}")
-    except Exception as e:
-        logger.error(f"Ошибка проверки аренд: {e}")
+async def handle_admin_actions(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.data == "admin_back": await show_admin_panel_query(query)
+    elif query.data.startswith("view_ticket_"):
+        ticket_id = int(query.data.split("_")[2])
+        ticket = db.get_ticket(ticket_id)
+        messages = db.get_ticket_messages(ticket_id)
+        db.mark_ticket_read(ticket_id)
+        text = f"🎫 Обращение #{ticket_id}\n\n"
+        for msg in messages[-10:]:
+            sender = "👤" if msg['sender'] == 'user' else "👮‍♂️"
+            text += f"{sender}: {msg['message']}\n"
+        keyboard = [[InlineKeyboardButton("↩️ Ответить", callback_data=f"reply_ticket_{ticket_id}")], [InlineKeyboardButton("✅ Решено", callback_data=f"resolve_ticket_{ticket_id}")], [InlineKeyboardButton("🔙 Назад", callback_data="admin_support")]]
+        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
+    elif query.data.startswith("reply_ticket_"):
+        ticket_id = int(query.data.split("_")[2])
+        context.user_data['admin_reply_ticket_id'] = ticket_id
+        await query.message.reply_text(f"✍️ Ответ для #{ticket_id}:")
+    elif query.data.startswith("resolve_ticket_"):
+        ticket_id = int(query.data.split("_")[2])
+        db.resolve_ticket(ticket_id)
+        await query.edit_message_text(f"✅ Обращение #{ticket_id} закрыто.")
+    elif query.data.startswith("admin_end_"):
+        rental_id = int(query.data.split("_")[2])
+        user_id = db.complete_rental(rental_id)
+        if user_id:
+            await notify_user(user_id, "⚠️ Ваша аренда была завершена администратором.")
+        await query.edit_message_text(f"✅ Аренда #{rental_id} принудительно завершена.")
+
+async def show_admin_panel_query(query):
+    keyboard = [[InlineKeyboardButton("📊 Статус", callback_data="admin_status")], [InlineKeyboardButton("👥 Аренды", callback_data="admin_rentals")], [InlineKeyboardButton("🔭 Поддержка", callback_data="admin_support")]]
+    await query.edit_message_text("🛠️ Админ панель", reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def show_website_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"🌐 Веб-админ панель\n\nДоступ: http://localhost:5000\nЛогин: admin / admin123")
+
+async def handle_support_actions(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.data == "create_ticket":
+        context.user_data['creating_ticket'] = True
+        await query.edit_message_text("✍️ Введите тему обращения:")
+    elif query.data.startswith("open_ticket_"):
+        ticket_id = int(query.data.split("_")[2])
+        context.user_data['active_ticket_id'] = ticket_id
+        ticket = db.get_ticket(ticket_id)
+        messages = db.get_ticket_messages(ticket_id)
+        text = f"🎫 Обращение #{ticket_id}: {ticket['subject']}\n\n"
+        for msg in messages[-10:]:
+            sender = "👤" if msg['sender'] == 'user' else "👮‍♂️"
+            text += f"{sender}: {msg['message']}\n"
+        await query.edit_message_text(text)
 
 def main():
     global app_instance
+    print("⏳ Инициализация приложения...")
     application = Application.builder().token(BOT_TOKEN).build()
     app_instance = application
     
     application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("myid", get_my_id))
-    application.add_handler(CommandHandler("rent", rent_locker))
-    application.add_handler(CommandHandler("open", open_locker))
-    application.add_handler(CommandHandler("close", close_locker))
-    application.add_handler(CommandHandler("myrental", check_rental_status))
-    application.add_handler(CommandHandler("mycards", show_my_cards))
-    application.add_handler(CommandHandler("end", end_rental))
-    application.add_handler(CommandHandler("support", support_command))
-    application.add_handler(CommandHandler("admin", show_admin_panel))
-    application.add_handler(CommandHandler("website", show_website_info))
-    
     application.add_handler(CallbackQueryHandler(handle_locker_selection, pattern="^(rent_|cancel)"))
-    application.add_handler(CallbackQueryHandler(handle_card_actions, pattern="^(add_demo_card_|delete_card_|cancel_cards)"))
+    application.add_handler(CallbackQueryHandler(handle_card_actions, pattern="^(add_real_card_|add_demo_card_|delete_card_|cancel_cards)"))
     application.add_handler(CallbackQueryHandler(handle_admin_panel, pattern="^(admin_status|admin_rentals|admin_support|admin_refresh)"))
     application.add_handler(CallbackQueryHandler(handle_admin_actions, pattern="^(admin_back|admin_end_|view_ticket_|reply_ticket_|resolve_ticket_)"))
     application.add_handler(CallbackQueryHandler(handle_support_actions, pattern="^(create_ticket|open_ticket_)"))
-    
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
     
-    check_expired_rentals()
+    print("🛰️ Запуск JobQueue (опрос ESP32)...")
+    application.job_queue.run_repeating(poll_esp32_data, interval=1.0, first=5.0)
     
-    logger.info("🤖 Telegram бот запущен!")
-    logger.info("🌐 Веб-сайт доступен по адресу: http://localhost:5000")
+    print("✅ БОТ ЗАПУЩЕН И ГОТОВ К РАБОТЕ!")
+    print("--- Нажмите Ctrl+C для остановки ---")
     application.run_polling()
 
 if __name__ == '__main__':

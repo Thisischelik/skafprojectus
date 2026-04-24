@@ -144,7 +144,6 @@ class LockerDatabase:
     def migrate_schema(self):
         cursor = self.conn.cursor()
         try:
-
             cursor.execute("PRAGMA table_info(chat_messages)")
             columns = [info[1] for info in cursor.fetchall()]
             if 'ticket_id' not in columns:
@@ -442,7 +441,6 @@ class LockerDatabase:
         return cursor.fetchall()
 
     def add_support_message(self, user_id, message):
-
         active_ticket = self.get_active_ticket(user_id)
         if active_ticket:
             return self.add_ticket_message(active_ticket['id'], user_id, 'user', message)
@@ -451,7 +449,6 @@ class LockerDatabase:
             return self.add_ticket_message(ticket_id, user_id, 'user', message)
 
     def add_chat_message(self, user_id, sender, message):
-
         return self.add_support_message(user_id, message)
 
     def create_ticket(self, user_id, subject):
@@ -541,7 +538,6 @@ class LockerDatabase:
         self.conn.commit()
 
     def get_chat_history(self, user_id):
-
         cursor = self.conn.cursor()
         cursor.execute('''
             SELECT * FROM chat_messages
@@ -551,19 +547,15 @@ class LockerDatabase:
         return cursor.fetchall()
 
     def get_chat_users(self):
-
         return []
 
     def mark_chat_read(self, user_id):
-
         pass
 
     def get_support_messages(self, status=None):
-
         return []
 
     def update_support_message(self, message_id, status, admin_response=None):
-
         pass
 
     def log_website_action(self, action, data):
